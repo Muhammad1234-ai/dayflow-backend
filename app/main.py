@@ -165,8 +165,7 @@ def upsert_daily_log(payload: schemas.DailyLogCreate, db: Session = Depends(get_
 
     if log:
         log.completed = payload.completed
-        if payload.notes is not None:
-            log.notes = payload.notes
+        log.notes = payload.notes
     else:
         log = models.DailyLog(
             habit_id=payload.habit_id,
@@ -179,6 +178,91 @@ def upsert_daily_log(payload: schemas.DailyLogCreate, db: Session = Depends(get_
     db.commit()
     db.refresh(log)
     return log
+
+
+@api_router.get("/logs", response_model=List[schemas.DailyLogHistoryOut])
+def list_daily_logs(
+    days: int = Query(default=90, ge=1, le=365),
+    db: Session = Depends(get_db),
+):
+    today = get_today_tashkent()
+    start_date = today - timedelta(days=days - 1)
+    rows = (
+        db.query(models.DailyLog, models.Habit)
+        .join(models.Habit, models.DailyLog.habit_id == models.Habit.id)
+        .filter(models.DailyLog.log_date >= start_date)
+        .order_by(models.DailyLog.log_date.desc(), models.DailyLog.habit_id.asc())
+        .all()
+    )
+    return [
+        schemas.DailyLogHistoryOut(
+            id=log.id,
+            log_date=log.log_date,
+            habit_id=log.habit_id,
+            habit_name=habit.name,
+            category=habit.category,
+            completed=bool(log.completed),
+            notes=log.notes,
+        )
+        for log, habit in rows
+    ]
+
+
+@api_router.post("/logs/bulk", response_model=schemas.DailyLogBulkResult)
+def bulk_upsert_daily_logs(
+    payload: schemas.DailyLogBulkRequest,
+    db: Session = Depends(get_db),
+):
+    valid_habit_ids = {row[0] for row in db.query(models.Habit.id).all()}
+    today = get_today_tashkent()
+    inserted = 0
+    updated = 0
+    skipped = 0
+
+    seen_pairs = set()
+    for item in payload.items:
+        if item.habit_id not in valid_habit_ids:
+            skipped += 1
+            continue
+        target_date = item.log_date or today
+        pair = (target_date, item.habit_id)
+        if pair in seen_pairs:
+            skipped += 1
+            continue
+        seen_pairs.add(pair)
+
+        existing = (
+            db.query(models.DailyLog)
+            .filter(
+                models.DailyLog.habit_id == item.habit_id,
+                models.DailyLog.log_date == target_date,
+            )
+            .first()
+        )
+        if existing:
+            if payload.overwrite:
+                existing.completed = item.completed
+                existing.notes = item.notes
+                updated += 1
+            else:
+                skipped += 1
+        else:
+            db.add(
+                models.DailyLog(
+                    habit_id=item.habit_id,
+                    log_date=target_date,
+                    completed=item.completed,
+                    notes=item.notes,
+                )
+            )
+            inserted += 1
+
+    db.commit()
+    return schemas.DailyLogBulkResult(
+        inserted=inserted,
+        updated=updated,
+        skipped=skipped,
+    )
 
 
 @api_router.get("/workouts", response_model=List[schemas.WorkoutOut])

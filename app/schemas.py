@@ -35,6 +35,27 @@ class DailyLogOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class DailyLogHistoryOut(BaseModel):
+    id: int
+    log_date: date
+    habit_id: int
+    habit_name: str
+    category: str
+    completed: bool
+    notes: Optional[str] = None
+
+
+class DailyLogBulkRequest(BaseModel):
+    items: List[DailyLogCreate] = Field(..., max_length=500)
+    overwrite: bool = False
+
+
+class DailyLogBulkResult(BaseModel):
+    inserted: int
+    updated: int
+    skipped: int
+
+
 class WorkoutCreate(BaseModel):
     week_number: int = 1
     day_of_week: str = Field(..., description="monday, tuesday, ... sunday")
