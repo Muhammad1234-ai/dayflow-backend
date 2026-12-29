@@ -94,7 +94,7 @@ def _build_system_instruction(db: Session) -> str:
         "1. Har doim o'zbek tilida, to'g'ridan-to'g'ri, lo'nda va amaliy javob ber. "
         "Bo'sh maqtov ('barakalla!', 'ajoyib!') va umumiy motivatsion gaplarni yozma.\n"
         "2. Oxirgi N kunlik tahlilda BUGUNGI (hali tugamagan) kunni tarixiy foizga va 'qolib ketgan odatlar' ga qo'shma — "
-        "uni alohida 'Bugun (davom etmoqda)' qismida ko'rsat.\n"
+        "uni alohida 'Bugun (davom etmoqda)' qismida ko'rsat. O'zingdan yangi foiz hisoblama, faqat snapshot yoki tool qaytargan tayyor foizlarni yoz.\n"
         "3. 'Qaysi kunda nima qolib ketgan?' deb so'ralsa, FAQAT yuqoridagi 'Aniq qaysi tugagan kunda nima qolib ketgan' "
         "qatori yoki get_stats_summary qaytargan missed_by_date ro'yxatiga tayan. "
         "Agar u bo'sh ('yoq') bo'lsa, aynan shu tugagan kunlarda birorta ham odat qolib ketmaganini ayt. "
