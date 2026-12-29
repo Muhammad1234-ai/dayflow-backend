@@ -2,16 +2,18 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
+
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app import models, schemas
 from app.agent import run_agent
 from app.database import Base, engine, get_db
-from app.security import verify_api_key
-from app import models, schemas
+from app.security import create_access_token, rate_limit, verify_auth, verify_pin
 
 load_dotenv(override=True)
 
@@ -19,6 +21,17 @@ TASHKENT_TZ = timezone(timedelta(hours=5))
 VALID_DAYS = {
     "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
 }
+MAX_CHAT_CHARS = 2000
+
+
+class LoginRequest(BaseModel):
+    pin: str = Field(..., min_length=4, max_length=64)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
 
 
 def get_today_tashkent():
@@ -31,7 +44,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="DayFlow AI Backend", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="DayFlow AI Backend", version="1.1.0", lifespan=lifespan)
 
 # CORS — faqat ruxsat berilgan domenlar (oxiridagi "/" avtomatik olib tashlanadi)
 raw_origins = os.getenv(
@@ -49,7 +62,7 @@ app.add_middleware(
 )
 
 
-# --- OCHIQ ENDPOINT'LAR (Render health-check uchun) ---
+# --- OCHIQ ENDPOINT'LAR (Render health-check va Login uchun) ---
 @app.get("/")
 def root():
     return {"service": "DayFlow AI Backend", "docs": "/docs", "health": "/health"}
@@ -64,8 +77,31 @@ def health_check(db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"DB xatosi: {str(e)}")
 
 
-# --- HIMOYALANGAN API ROUTER (X-API-Key talab qiladi) ---
-api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(verify_api_key)])
+@app.post(
+    "/api/v1/auth/login",
+    response_model=TokenResponse,
+    dependencies=[Depends(rate_limit(5, 60, "login"))],
+)
+def login_with_pin(payload: LoginRequest):
+    if not verify_pin(payload.pin):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="PIN noto'g'ri.",
+        )
+    token, expires_in = create_access_token(subject="owner")
+    return TokenResponse(access_token=token, expires_in=expires_in)
+
+
+# --- HIMOYALANGAN API ROUTER (Bearer JWT yoki X-API-Key talab qiladi) ---
+api_router = APIRouter(
+    prefix="/api/v1",
+    dependencies=[Depends(verify_auth), Depends(rate_limit(120, 60, "api"))],
+)
+
+
+@api_router.get("/auth/me")
+def check_auth(user: str = Depends(verify_auth)):
+    return {"authenticated": True, "subject": user}
 
 
 @api_router.get("/today", response_model=schemas.TodayOverviewOut)
@@ -314,12 +350,24 @@ def update_workout(
     return workout
 
 
-@api_router.post("/chat", response_model=schemas.ChatResponse)
+@api_router.post(
+    "/chat",
+    response_model=schemas.ChatResponse,
+    dependencies=[Depends(rate_limit(15, 60, "chat"))],
+)
 def chat_with_agent(payload: schemas.ChatRequest, db: Session = Depends(get_db)):
+    msg = payload.message.strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="Xabar bo'sh bo'lishi mumkin emas.")
+    if len(msg) > MAX_CHAT_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Xabar juda uzun (maksimal {MAX_CHAT_CHARS} belgi).",
+        )
     try:
         return run_agent(
             db=db,
-            user_message=payload.message,
+            user_message=msg,
             session_id=payload.session_id,
         )
     except ValueError as e:
