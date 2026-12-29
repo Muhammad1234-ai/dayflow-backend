@@ -1,4 +1,5 @@
 import os
+import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -9,10 +10,17 @@ from app.tools import build_coach_context, create_agent_tools
 
 load_dotenv(override=True)
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 MAX_HISTORY_MESSAGES = 12
 MAX_TOOL_STEPS = 5
+MAX_RETRIES_PER_MODEL = 3
+RETRY_DELAYS_SEC = (1.5, 3.0)
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 MUTATING_TOOLS = {"log_daily_item", "update_workout_plan"}
+
+
+class TransientAIError(RuntimeError):
+    """Gemini API vaqtincha band yoki javob bermayotgan holat."""
 
 
 def _get_client() -> genai.Client:
@@ -20,6 +28,58 @@ def _get_client() -> genai.Client:
     if not api_key or api_key == "keyinroq_kiritamiz":
         raise ValueError("GEMINI_API_KEY to'g'ri kiritilmagan. .env faylini tekshiring.")
     return genai.Client(api_key=api_key)
+
+
+def _get_model_candidates() -> list[str]:
+    primary = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+    raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", "")
+    fallbacks = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
+    return list(dict.fromkeys(m for m in (primary, *fallbacks) if m))
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(code, int) and code in RETRYABLE_STATUS_CODES:
+        return True
+    text = str(exc).upper()
+    return any(
+        token in text
+        for token in (
+            "503",
+            "UNAVAILABLE",
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "DEADLINE_EXCEEDED",
+            "OVERLOADED",
+        )
+    )
+
+
+def _generate_with_retry(
+    client: genai.Client,
+    contents,
+    config: types.GenerateContentConfig,
+):
+    last_exc = None
+    for model_name in _get_model_candidates():
+        for attempt in range(MAX_RETRIES_PER_MODEL):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not _is_retryable_error(exc):
+                    raise
+                if attempt < MAX_RETRIES_PER_MODEL - 1:
+                    delay = RETRY_DELAYS_SEC[min(attempt, len(RETRY_DELAYS_SEC) - 1)]
+                    time.sleep(delay)
+
+    raise TransientAIError(
+        "Gemini serveri hozir vaqtincha band (503). Bir daqiqadan keyin qayta urinib ko'ring."
+    ) from last_exc
 
 
 def _build_system_instruction(db: Session) -> str:
@@ -35,18 +95,20 @@ def _build_system_instruction(db: Session) -> str:
         f"{live_snapshot}\n"
         "===================================\n\n"
         "Qoidalar:\n"
-        "1. Har doim o'zbek tilida, to'g'ridan-to'g'ri, keskin va amaliy javob ber. "
+        "1. Har doim o'zbek tilida, to'g'ridan-to'g'ri, lo'nda va amaliy javob ber. "
         "Bo'sh maqtov ('barakalla!', 'ajoyib!') va umumiy motivatsion gaplarni yozma.\n"
-        "2. Tahlil yoki maslahat berayotganda yuqoridagi aniq raqamlarga tayan: streak, oxirgi 7 kun foizi, "
-        "qolib ketgan (eng zaif) odatlar, bugun hali bajarilmagan punktlar va joriy soatni hisobga ol. "
-        "Yozuv bo'lmagan kunlarni avtomatik 'yutqazilgan kun' deb keskin xulosa qilma — buni aniq ajratib ayt.\n"
+        "2. Oxirgi N kunlik tahlilda quyidagilarni aniq ajratib ko'rsat:\n"
+        "   - nechta kunda yozuv bor va nechtasida yozuv yo'q (bo'sh kunlarni 'yutqazilgan' deb taxmin qilma);\n"
+        "   - faqat yozuv bor kunlar bo'yicha intizom foizi (buni barcha N kun foizi bilan aralashtirma!);\n"
+        "   - kunma-kun qisqa holat (to'liq / qisman / yozuv yo'q);\n"
+        "   - yozuv bor kunlar kesimida qolib ketgan odatlar va bugun hali bajarilmagan punktlar.\n"
         "3. Foydalanuvchi 7 kundan uzoqroq davrni (masalan, 30 kunlik) so'rasa, albatta get_stats_summary(days=...) tool'ini chaqir.\n"
         "4. Foydalanuvchi biror odatni bajarganini yoki skip qilganini aytsa, har biri uchun log_daily_item tool'ini chaqir "
         "(skip bo'lsa: completed=False, notes='skipped'; kechagi/o'tgan kun bo'lsa: log_date='YYYY-MM-DD'). "
-        "Tool ma'lumotni yangilagandan keyin yuqoridagi eski snapshot emas, tool qaytargan natijaga tayanib qisqa tasdiq ber.\n"
+        "Tool ma'lumotni yangilagandan keyin eski snapshot emas, tool qaytargan natijaga tayanib sana va odat nomlarini aniq tasdiqla.\n"
         "5. Mashq rejasini o'zgartirish so'ralsa, update_workout_plan tool'idan foydalan. "
         "O'zgarish so'ralmagan bo'lsa, faqat faol rejadagi mashqlar asosida tavsiya ber.\n"
-        "6. Javoblarni ixcham tut (odatda 3-6 qator): hozirgi holat -> asosiy bo'shliq -> bugun uchun 1-2 aniq harakat."
+        "6. Javoblarni ixcham tut (odatda 4-7 qator): holat -> bo'shliq -> bugun uchun 1-2 aniq harakat."
     )
 
 
@@ -55,7 +117,6 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
     tool_functions = create_agent_tools(db)
     tool_map = {fn.__name__: fn for fn in tool_functions}
 
-    # 1. Bazadan oxirgi N ta chat xabarini yuklaymiz
     recent_messages = (
         db.query(models.ChatMessage)
         .filter(models.ChatMessage.session_id == session_id)
@@ -83,16 +144,15 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
         system_instruction=_build_system_instruction(db),
         tools=tool_functions,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        temperature=0.3,
+        temperature=0.25,
     )
 
     tools_used = []
     final_reply = ""
 
-    # 2. Agent Tool-Calling sikli
     for _ in range(MAX_TOOL_STEPS):
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
+        response = _generate_with_retry(
+            client=client,
             contents=contents,
             config=config,
         )
@@ -135,7 +195,6 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
     if not final_reply:
         final_reply = "So'rov bajarildi, lekin yakuniy matn shakllanmadi."
 
-    # 3. Foydalanuvchi xabari va agent javobini chat_messages jadvaliga saqlaymiz
     unique_tools = list(dict.fromkeys(tools_used))
     data_updated = any(t in MUTATING_TOOLS for t in unique_tools)
 

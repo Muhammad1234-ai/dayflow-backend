@@ -76,7 +76,6 @@ def build_coach_context(db: Session, days: int = 7) -> str:
     done_dates = {log.log_date for log in recent_logs if log.completed}
     streak_days = _compute_active_streak(done_dates, today)
 
-    # Bugungi holat
     today_map = {log.habit_id: log for log in recent_logs if log.log_date == today}
     done_today = []
     skipped_today = []
@@ -94,7 +93,6 @@ def build_coach_context(db: Session, days: int = 7) -> str:
     total_habits = len(habits)
     today_rate = round((len(done_today) / total_habits) * 100, 1) if total_habits else 0.0
 
-    # Oxirgi N kunlik statistika
     window_start = today - timedelta(days=days - 1)
     window_dates = [window_start + timedelta(days=i) for i in range(days)]
     logs_in_window = [log for log in recent_logs if log.log_date >= window_start]
@@ -121,9 +119,11 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         else 0.0
     )
     recorded_count = len(recorded_dates)
+    empty_count = days - recorded_count
+    total_possible_recorded = total_habits * recorded_count
     rate_recorded = (
-        round((total_done_window / (total_habits * recorded_count)) * 100, 1)
-        if total_habits and recorded_count
+        round((total_done_window / total_possible_recorded) * 100, 1)
+        if total_possible_recorded
         else 0.0
     )
 
@@ -139,16 +139,16 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         key=lambda x: (x["done"], -x["skipped"], x["name"]),
     )
     weakest = [
-        f"{x['name']} ({x['done']}/{days} bajarildi"
+        f"{x['name']} ({x['done']}/{recorded_count} yozuvli kunda"
         + (f", {x['skipped']} skip" if x["skipped"] else "")
         + ")"
         for x in habit_stats[:4]
-        if x["done"] < days
+        if recorded_count > 0 and x["done"] < recorded_count
     ]
     strongest = [
-        f"{x['name']} ({x['done']}/{days})"
+        f"{x['name']} ({x['done']}/{recorded_count} yozuvli kunda)"
         for x in reversed(habit_stats[-3:])
-        if x["done"] > 0
+        if recorded_count > 0 and x["done"] > 0
     ]
 
     daily_lines = []
@@ -160,7 +160,6 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         else:
             daily_lines.append(f"{d} ({d_uz}): yozuv yo'q")
 
-    # Sport haftasi va bugungi mashqlar
     all_workouts = (
         db.query(models.WorkoutPlan)
         .filter(models.WorkoutPlan.is_active == True)
@@ -190,10 +189,11 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         f"- O'tkazib yuborilgan (skip): {', '.join(skipped_today) if skipped_today else 'yoq'}",
         "",
         f"OXIRGI {days} KUN ({window_start} .. {today}):",
-        f"- Yozuv bor kunlar: {recorded_count}/{days}",
-        f"- Barcha {days} kun bo'yicha o'rtacha: {rate_all_days}% | Faqat yozuv bor kunlar bo'yicha: {rate_recorded}%",
-        f"- Eng zaif / qolib ketgan odatlar: {', '.join(weakest) if weakest else 'yoq'}",
-        f"- Eng barqaror odatlar: {', '.join(strongest) if strongest else 'yoq'}",
+        f"- Yozuv kiritilgan kunlar: {recorded_count}/{days} ({empty_count} kunda yozuv yo'q)",
+        f"- Faqat yozuv bor {recorded_count} kun bo'yicha intizom: {rate_recorded}% ({total_done_window}/{total_possible_recorded})",
+        f"- Barcha {days} kun (bo'sh kunlar=0% qo'shilganda): {rate_all_days}% ({total_done_window}/{total_possible_window})",
+        f"- Yozuv bor kunlarda qolib ketgan odatlar: {', '.join(weakest) if weakest else 'yoq'}",
+        f"- Yozuv bor kunlarda eng barqaror odatlar: {', '.join(strongest) if strongest else 'yoq'}",
         f"- Kunma-kun: {' | '.join(daily_lines)}",
         "",
         f"SPORT REJASI (faol hafta: {week_label}, bugun: {day_uz}):",
@@ -464,6 +464,7 @@ def create_agent_tools(db: Session):
 
         window_logs = [log for log in logs if log.log_date >= start_date]
         recorded_dates = {log.log_date for log in window_logs}
+        recorded_count = len(recorded_dates)
         done_counts = {h.id: 0 for h in habits}
         skip_counts = {h.id: 0 for h in habits}
 
@@ -483,8 +484,10 @@ def create_agent_tools(db: Session):
                 "habit_name": h.name,
                 "completed_days": c,
                 "skipped_days": s,
+                "recorded_days": recorded_count,
                 "out_of_days": days,
-                "rate_percent": round((c / days) * 100, 1),
+                "rate_recorded_percent": round((c / recorded_count) * 100, 1) if recorded_count else 0.0,
+                "rate_all_days_percent": round((c / days) * 100, 1),
             })
 
         breakdown_sorted = sorted(
@@ -492,23 +495,23 @@ def create_agent_tools(db: Session):
             key=lambda x: (x["completed_days"], -x["skipped_days"]),
             reverse=True,
         )
-        total_possible = len(habits) * days
-        overall_rate = round((total_done / total_possible) * 100, 1) if total_possible else 0.0
-        recorded_count = len(recorded_dates)
-        recorded_rate = (
-            round((total_done / (len(habits) * recorded_count)) * 100, 1)
-            if recorded_count
-            else 0.0
-        )
+        total_possible_all = len(habits) * days
+        total_possible_recorded = len(habits) * recorded_count
+        overall_rate = round((total_done / total_possible_all) * 100, 1) if total_possible_all else 0.0
+        recorded_rate = round((total_done / total_possible_recorded) * 100, 1) if total_possible_recorded else 0.0
 
         return {
             "period_days": days,
             "from_date": str(start_date),
             "to_date": str(today),
             "recorded_days": recorded_count,
+            "empty_days": days - recorded_count,
             "active_streak_days": streak_days,
-            "overall_completion_percent": overall_rate,
+            "total_completed": total_done,
+            "total_possible_recorded": total_possible_recorded,
             "recorded_days_completion_percent": recorded_rate,
+            "total_possible_all_days": total_possible_all,
+            "all_days_completion_percent": overall_rate,
             "strongest_habit": breakdown_sorted[0],
             "weakest_habit": breakdown_sorted[-1],
             "habits_breakdown": breakdown_sorted,
