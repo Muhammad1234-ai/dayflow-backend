@@ -5,7 +5,7 @@ from google.genai import types
 from sqlalchemy.orm import Session
 
 from app import models
-from app.tools import create_agent_tools, get_today_tashkent
+from app.tools import build_coach_context, create_agent_tools
 
 load_dotenv(override=True)
 
@@ -22,19 +22,31 @@ def _get_client() -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
-def _build_system_instruction() -> str:
-    today = get_today_tashkent()
-    day_name = today.strftime("%A")
+def _build_system_instruction(db: Session) -> str:
+    try:
+        live_snapshot = build_coach_context(db, days=7)
+    except Exception:
+        db.rollback()
+        live_snapshot = "Jonli snapshot vaqtincha yuklanmadi — kerakli ma'lumot uchun tool'larni chaqir."
+
     return (
-        "Sen DayFlow ilovasining shaxsiy intizom, kun tartibi va mashg'ulotlar bo'yicha AI agentisan.\n"
-        f"Bugungi sana (Toshkent vaqti): {today} ({day_name}).\n"
+        "Sen DayFlow ilovasining shaxsiy intizom, kun tartibi va mashg'ulotlar bo'yicha AI murabbiyisan.\n\n"
+        "=== JONLI MA'LUMOTLAR (NEON DB) ===\n"
+        f"{live_snapshot}\n"
+        "===================================\n\n"
         "Qoidalar:\n"
-        "1. Har doim o'zbek tilida, aniq, qisqa va amaliy javob ber.\n"
-        "2. Foydalanuvchining odatlari, statistikasi yoki mashqlari haqida taxmin qilma — albatta mos tool'ni chaqir.\n"
-        "3. Foydalanuvchi bir nechta odatni bajarganini aytsa, har biri uchun log_daily_item tool'ini chaqir. "
-        "Agar aniq nomini bilmasang, avval get_today_overview orqali ro'yxatni ko'rib ol.\n"
-        "4. Mashq rejasini o'zgartirish so'ralsa, update_workout_plan tool'idan foydalan.\n"
-        "5. Tool natijasini tasdiqlab, ortiqcha cho'zmasdan yakuniy javob ber."
+        "1. Har doim o'zbek tilida, to'g'ridan-to'g'ri, keskin va amaliy javob ber. "
+        "Bo'sh maqtov ('barakalla!', 'ajoyib!') va umumiy motivatsion gaplarni yozma.\n"
+        "2. Tahlil yoki maslahat berayotganda yuqoridagi aniq raqamlarga tayan: streak, oxirgi 7 kun foizi, "
+        "qolib ketgan (eng zaif) odatlar, bugun hali bajarilmagan punktlar va joriy soatni hisobga ol. "
+        "Yozuv bo'lmagan kunlarni avtomatik 'yutqazilgan kun' deb keskin xulosa qilma — buni aniq ajratib ayt.\n"
+        "3. Foydalanuvchi 7 kundan uzoqroq davrni (masalan, 30 kunlik) so'rasa, albatta get_stats_summary(days=...) tool'ini chaqir.\n"
+        "4. Foydalanuvchi biror odatni bajarganini yoki skip qilganini aytsa, har biri uchun log_daily_item tool'ini chaqir "
+        "(skip bo'lsa: completed=False, notes='skipped'; kechagi/o'tgan kun bo'lsa: log_date='YYYY-MM-DD'). "
+        "Tool ma'lumotni yangilagandan keyin yuqoridagi eski snapshot emas, tool qaytargan natijaga tayanib qisqa tasdiq ber.\n"
+        "5. Mashq rejasini o'zgartirish so'ralsa, update_workout_plan tool'idan foydalan. "
+        "O'zgarish so'ralmagan bo'lsa, faqat faol rejadagi mashqlar asosida tavsiya ber.\n"
+        "6. Javoblarni ixcham tut (odatda 3-6 qator): hozirgi holat -> asosiy bo'shliq -> bugun uchun 1-2 aniq harakat."
     )
 
 
@@ -68,7 +80,7 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
     )
 
     config = types.GenerateContentConfig(
-        system_instruction=_build_system_instruction(),
+        system_instruction=_build_system_instruction(db),
         tools=tool_functions,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         temperature=0.3,
@@ -102,6 +114,7 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
                     try:
                         result = fn(**tool_args)
                     except Exception as exc:
+                        db.rollback()
                         result = {"error": f"Tool xatosi: {str(exc)}"}
 
                 function_response_parts.append(

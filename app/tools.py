@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from app import models
 
@@ -14,9 +14,192 @@ DAY_ALIASES = {
     "sunday": "sunday", "yakshanba": "sunday",
 }
 
+DAY_NAMES_UZ = {
+    "monday": "Dushanba",
+    "tuesday": "Seshanba",
+    "wednesday": "Chorshanba",
+    "thursday": "Payshanba",
+    "friday": "Juma",
+    "saturday": "Shanba",
+    "sunday": "Yakshanba",
+}
 
-def get_today_tashkent():
-    return datetime.now(TASHKENT_TZ).date()
+
+def get_now_tashkent() -> datetime:
+    return datetime.now(TASHKENT_TZ)
+
+
+def get_today_tashkent() -> date:
+    return get_now_tashkent().date()
+
+
+def _is_skipped(log) -> bool:
+    return bool(log and not log.completed and "skip" in (log.notes or "").lower())
+
+
+def _compute_active_streak(done_dates: set[date], today: date) -> int:
+    """Kamida 1 ta faol odat bajarilgan ketma-ket kunlar sonini qaytaradi."""
+    cursor = today if today in done_dates else today - timedelta(days=1)
+    streak = 0
+    while cursor in done_dates:
+        streak += 1
+        cursor -= timedelta(days=1)
+    return streak
+
+
+def build_coach_context(db: Session, days: int = 7) -> str:
+    """System prompt uchun Neon DB'dan ixcham va aniq jonli kontekst yig'adi."""
+    now = get_now_tashkent()
+    today = now.date()
+    day_key = today.strftime("%A").lower()
+    day_uz = DAY_NAMES_UZ.get(day_key, day_key)
+
+    habits = (
+        db.query(models.Habit)
+        .filter(models.Habit.is_active == True)
+        .order_by(models.Habit.id)
+        .all()
+    )
+    active_ids = {h.id for h in habits}
+
+    history_start = today - timedelta(days=90)
+    recent_logs = (
+        db.query(models.DailyLog)
+        .filter(
+            models.DailyLog.log_date >= history_start,
+            models.DailyLog.log_date <= today,
+        )
+        .all()
+    )
+    recent_logs = [log for log in recent_logs if log.habit_id in active_ids]
+
+    done_dates = {log.log_date for log in recent_logs if log.completed}
+    streak_days = _compute_active_streak(done_dates, today)
+
+    # Bugungi holat
+    today_map = {log.habit_id: log for log in recent_logs if log.log_date == today}
+    done_today = []
+    skipped_today = []
+    pending_today = []
+
+    for h in habits:
+        log = today_map.get(h.id)
+        if log and log.completed:
+            done_today.append(h.name)
+        elif _is_skipped(log):
+            skipped_today.append(h.name)
+        else:
+            pending_today.append(h.name)
+
+    total_habits = len(habits)
+    today_rate = round((len(done_today) / total_habits) * 100, 1) if total_habits else 0.0
+
+    # Oxirgi N kunlik statistika
+    window_start = today - timedelta(days=days - 1)
+    window_dates = [window_start + timedelta(days=i) for i in range(days)]
+    logs_in_window = [log for log in recent_logs if log.log_date >= window_start]
+    recorded_dates = {log.log_date for log in logs_in_window}
+
+    done_by_day = {d: 0 for d in window_dates}
+    skip_by_day = {d: 0 for d in window_dates}
+    done_by_habit = {h.id: 0 for h in habits}
+    skip_by_habit = {h.id: 0 for h in habits}
+
+    for log in logs_in_window:
+        if log.completed:
+            done_by_day[log.log_date] += 1
+            done_by_habit[log.habit_id] += 1
+        elif _is_skipped(log):
+            skip_by_day[log.log_date] += 1
+            skip_by_habit[log.habit_id] += 1
+
+    total_done_window = sum(done_by_habit.values())
+    total_possible_window = total_habits * days
+    rate_all_days = (
+        round((total_done_window / total_possible_window) * 100, 1)
+        if total_possible_window
+        else 0.0
+    )
+    recorded_count = len(recorded_dates)
+    rate_recorded = (
+        round((total_done_window / (total_habits * recorded_count)) * 100, 1)
+        if total_habits and recorded_count
+        else 0.0
+    )
+
+    habit_stats = sorted(
+        [
+            {
+                "name": h.name,
+                "done": done_by_habit[h.id],
+                "skipped": skip_by_habit[h.id],
+            }
+            for h in habits
+        ],
+        key=lambda x: (x["done"], -x["skipped"], x["name"]),
+    )
+    weakest = [
+        f"{x['name']} ({x['done']}/{days} bajarildi"
+        + (f", {x['skipped']} skip" if x["skipped"] else "")
+        + ")"
+        for x in habit_stats[:4]
+        if x["done"] < days
+    ]
+    strongest = [
+        f"{x['name']} ({x['done']}/{days})"
+        for x in reversed(habit_stats[-3:])
+        if x["done"] > 0
+    ]
+
+    daily_lines = []
+    for d in window_dates:
+        d_uz = DAY_NAMES_UZ.get(d.strftime("%A").lower(), "")[:3]
+        if d in recorded_dates:
+            skip_note = f", {skip_by_day[d]} skip" if skip_by_day[d] else ""
+            daily_lines.append(f"{d} ({d_uz}): {done_by_day[d]}/{total_habits}{skip_note}")
+        else:
+            daily_lines.append(f"{d} ({d_uz}): yozuv yo'q")
+
+    # Sport haftasi va bugungi mashqlar
+    all_workouts = (
+        db.query(models.WorkoutPlan)
+        .filter(models.WorkoutPlan.is_active == True)
+        .order_by(models.WorkoutPlan.week_number, models.WorkoutPlan.id)
+        .all()
+    )
+    active_weeks = sorted({w.week_number for w in all_workouts if w.week_number is not None})
+    week_label = (
+        f"{active_weeks[-1]}-hafta"
+        if len(active_weeks) == 1
+        else (", ".join(f"{w}-hafta" for w in active_weeks) if active_weeks else "belgilanmagan")
+    )
+    today_workouts = [w for w in all_workouts if w.day_of_week == day_key]
+    workout_lines = [
+        f"- {w.exercise_name}: {w.target_value}"
+        + (f" ({w.week_number}-hafta)" if len(active_weeks) > 1 else "")
+        for w in today_workouts
+    ]
+
+    lines = [
+        f"Sana va vaqt (Toshkent): {today} ({day_uz}), {now.strftime('%H:%M')}",
+        f"Ketma-ket faol kunlar (streak, >=1 odat bajarilgan): {streak_days} kun",
+        "",
+        f"BUGUNGI HOLAT ({len(done_today)}/{total_habits} = {today_rate}%):",
+        f"- Bajarilgan: {', '.join(done_today) if done_today else 'hali yoq'}",
+        f"- Bajarilmagan (hali kutmoqda): {', '.join(pending_today) if pending_today else 'qolmadi'}",
+        f"- O'tkazib yuborilgan (skip): {', '.join(skipped_today) if skipped_today else 'yoq'}",
+        "",
+        f"OXIRGI {days} KUN ({window_start} .. {today}):",
+        f"- Yozuv bor kunlar: {recorded_count}/{days}",
+        f"- Barcha {days} kun bo'yicha o'rtacha: {rate_all_days}% | Faqat yozuv bor kunlar bo'yicha: {rate_recorded}%",
+        f"- Eng zaif / qolib ketgan odatlar: {', '.join(weakest) if weakest else 'yoq'}",
+        f"- Eng barqaror odatlar: {', '.join(strongest) if strongest else 'yoq'}",
+        f"- Kunma-kun: {' | '.join(daily_lines)}",
+        "",
+        f"SPORT REJASI (faol hafta: {week_label}, bugun: {day_uz}):",
+        "\n".join(workout_lines) if workout_lines else "- Bugunga faol mashq belgilanmagan (dam olish kuni).",
+    ]
+    return "\n".join(lines)
 
 
 def create_agent_tools(db: Session):
@@ -42,16 +225,21 @@ def create_agent_tools(db: Session):
 
         habit_list = []
         done_count = 0
+        skipped_count = 0
         for h in habits:
             log = log_map.get(h.id)
             is_done = bool(log.completed) if log else False
+            is_skip = _is_skipped(log)
             if is_done:
                 done_count += 1
+            elif is_skip:
+                skipped_count += 1
             habit_list.append({
                 "habit_id": h.id,
                 "name": h.name,
                 "category": h.category,
                 "completed": is_done,
+                "skipped": is_skip,
                 "notes": log.notes if log else None,
             })
 
@@ -72,11 +260,13 @@ def create_agent_tools(db: Session):
             "day_of_week": day_name,
             "completion_rate_percent": rate,
             "completed_count": done_count,
+            "skipped_count": skipped_count,
             "total_habits": len(habits),
             "habits": habit_list,
             "workouts": [
                 {
                     "id": w.id,
+                    "week_number": w.week_number,
                     "exercise_name": w.exercise_name,
                     "target_value": w.target_value,
                 }
@@ -84,15 +274,37 @@ def create_agent_tools(db: Session):
             ],
         }
 
-    def log_daily_item(item_name: str, completed: bool = True, notes: str = "") -> dict:
-        """Bugungi sana uchun bitta odatni bajarilgan (True) yoki bajarilmagan (False) deb belgilaydi.
+    def log_daily_item(
+        item_name: str,
+        completed: bool = True,
+        notes: str = "",
+        log_date: str = "",
+    ) -> dict:
+        """Odatni bajarilgan (True), bajarilmagan (False) yoki skip (completed=False, notes="skipped") deb belgilaydi.
 
         Args:
             item_name: Odat nomi yoki uning bir qismi (masalan: "Kitob o'qish", "uyg'onish", "shadowboxing").
-            completed: Bajarilgan bo'lsa True, bekor qilish uchun False.
-            notes: Ixtiyoriy qisqa izoh.
+            completed: Bajarilgan bo'lsa True, bekor qilish yoki skip uchun False.
+            notes: Ixtiyoriy izoh. O'tkazib yuborish (skip) uchun "skipped" yozing.
+            log_date: Ixtiyoriy sana (YYYY-MM-DD). Bo'sh qoldirilsa bugungi sana olinadi.
         """
         today = get_today_tashkent()
+        target_date = today
+        if log_date and log_date.strip():
+            try:
+                parsed = date.fromisoformat(log_date.strip())
+            except ValueError:
+                return {
+                    "status": "error",
+                    "message": f"Noto'g'ri sana formati: '{log_date}'. YYYY-MM-DD yuboring.",
+                }
+            if parsed > today:
+                return {
+                    "status": "error",
+                    "message": "Kelajakdagi sana uchun odat belgilab bo'lmaydi.",
+                }
+            target_date = parsed
+
         habits = (
             db.query(models.Habit)
             .filter(models.Habit.is_active == True)
@@ -102,7 +314,6 @@ def create_agent_tools(db: Session):
         query = item_name.strip().lower()
         matched = None
 
-        # Avval aniq moslik, keyin qisman moslik qidiriladi
         for h in habits:
             if h.name.lower() == query:
                 matched = h
@@ -124,7 +335,7 @@ def create_agent_tools(db: Session):
             db.query(models.DailyLog)
             .filter(
                 models.DailyLog.habit_id == matched.id,
-                models.DailyLog.log_date == today,
+                models.DailyLog.log_date == target_date,
             )
             .first()
         )
@@ -134,10 +345,12 @@ def create_agent_tools(db: Session):
             log.completed = completed
             if clean_notes is not None:
                 log.notes = clean_notes
+            elif completed and log.notes and "skip" in log.notes.lower():
+                log.notes = None
         else:
             log = models.DailyLog(
                 habit_id=matched.id,
-                log_date=today,
+                log_date=target_date,
                 completed=completed,
                 notes=clean_notes,
             )
@@ -146,9 +359,10 @@ def create_agent_tools(db: Session):
         db.commit()
         return {
             "status": "updated",
-            "date": str(today),
+            "date": str(target_date),
             "habit_name": matched.name,
             "completed": completed,
+            "skipped": _is_skipped(log),
             "notes": log.notes,
         }
 
@@ -157,8 +371,8 @@ def create_agent_tools(db: Session):
 
         Args:
             day_of_week: Hafta kuni (monday, tuesday, wednesday, thursday, friday, saturday, sunday).
-            exercise_name: Mashq nomi (masalan: "Yugurish", "Turnik", "Planka").
-            new_target: Yangi maqsad qiymati (masalan: "15 min", "4x10", "3x90 sek").
+            exercise_name: Mashq nomi (masalan: "Yugurish", "Soya bilan jang", "Planka").
+            new_target: Yangi maqsad qiymati (masalan: "15 min", "4x3:00", "3x90 sek").
         """
         day_key = DAY_ALIASES.get(day_of_week.strip().lower())
         if not day_key:
@@ -167,14 +381,12 @@ def create_agent_tools(db: Session):
                 "message": f"Noto'g'ri hafta kuni: {day_of_week}. monday..sunday ko'rinishida yuboring.",
             }
 
-        workouts = (
+        all_active = (
             db.query(models.WorkoutPlan)
-            .filter(
-                models.WorkoutPlan.day_of_week == day_key,
-                models.WorkoutPlan.is_active == True,
-            )
+            .filter(models.WorkoutPlan.is_active == True)
             .all()
         )
+        workouts = [w for w in all_active if w.day_of_week == day_key]
 
         query = exercise_name.strip().lower()
         matched = None
@@ -189,14 +401,19 @@ def create_agent_tools(db: Session):
             db.commit()
             return {
                 "status": "updated",
+                "week_number": matched.week_number,
                 "day_of_week": day_key,
                 "exercise_name": matched.exercise_name,
                 "old_target": old_target,
                 "new_target": matched.target_value,
             }
 
+        current_week = max(
+            (w.week_number for w in all_active if w.week_number is not None),
+            default=1,
+        )
         new_workout = models.WorkoutPlan(
-            week_number=1,
+            week_number=current_week,
             day_of_week=day_key,
             exercise_name=exercise_name.strip(),
             target_value=new_target.strip(),
@@ -206,13 +423,14 @@ def create_agent_tools(db: Session):
         db.commit()
         return {
             "status": "created",
+            "week_number": current_week,
             "day_of_week": day_key,
             "exercise_name": new_workout.exercise_name,
             "new_target": new_workout.target_value,
         }
 
     def get_stats_summary(days: int = 7) -> dict:
-        """Oxirgi N kunlik odatlar intizomi, umumiy foiz, eng kuchli va eng zaif odatlarni hisoblaydi.
+        """Oxirgi N kunlik odatlar intizomi, streak, skip soni, eng kuchli va eng zaif odatlarni hisoblaydi.
 
         Args:
             days: Tahlil qilinadigan kunlar soni (1 dan 90 gacha, odatda 7 yoki 30).
@@ -230,42 +448,67 @@ def create_agent_tools(db: Session):
         if not habits:
             return {"message": "Faol odatlar topilmadi."}
 
+        active_ids = {h.id for h in habits}
+        streak_start = min(start_date, today - timedelta(days=90))
         logs = (
             db.query(models.DailyLog)
             .filter(
-                models.DailyLog.log_date >= start_date,
+                models.DailyLog.log_date >= streak_start,
                 models.DailyLog.log_date <= today,
-                models.DailyLog.completed == True,
             )
             .all()
         )
+        logs = [log for log in logs if log.habit_id in active_ids]
+        done_dates = {log.log_date for log in logs if log.completed}
+        streak_days = _compute_active_streak(done_dates, today)
 
-        counts = {h.id: 0 for h in habits}
-        for log in logs:
-            if log.habit_id in counts:
-                counts[log.habit_id] += 1
+        window_logs = [log for log in logs if log.log_date >= start_date]
+        recorded_dates = {log.log_date for log in window_logs}
+        done_counts = {h.id: 0 for h in habits}
+        skip_counts = {h.id: 0 for h in habits}
+
+        for log in window_logs:
+            if log.completed:
+                done_counts[log.habit_id] += 1
+            elif _is_skipped(log):
+                skip_counts[log.habit_id] += 1
 
         breakdown = []
         total_done = 0
         for h in habits:
-            c = counts[h.id]
+            c = done_counts[h.id]
+            s = skip_counts[h.id]
             total_done += c
             breakdown.append({
                 "habit_name": h.name,
                 "completed_days": c,
+                "skipped_days": s,
                 "out_of_days": days,
                 "rate_percent": round((c / days) * 100, 1),
             })
 
-        breakdown_sorted = sorted(breakdown, key=lambda x: x["completed_days"], reverse=True)
+        breakdown_sorted = sorted(
+            breakdown,
+            key=lambda x: (x["completed_days"], -x["skipped_days"]),
+            reverse=True,
+        )
         total_possible = len(habits) * days
         overall_rate = round((total_done / total_possible) * 100, 1) if total_possible else 0.0
+        recorded_count = len(recorded_dates)
+        recorded_rate = (
+            round((total_done / (len(habits) * recorded_count)) * 100, 1)
+            if recorded_count
+            else 0.0
+        )
 
         return {
             "period_days": days,
             "from_date": str(start_date),
             "to_date": str(today),
+            "recorded_days": recorded_count,
+            "active_streak_days": streak_days,
             "overall_completion_percent": overall_rate,
+            "recorded_days_completion_percent": recorded_rate,
             "strongest_habit": breakdown_sorted[0],
             "weakest_habit": breakdown_sorted[-1],
             "habits_breakdown": breakdown_sorted,
