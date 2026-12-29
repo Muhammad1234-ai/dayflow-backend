@@ -96,34 +96,44 @@ def build_coach_context(db: Session, days: int = 7) -> str:
     window_start = today - timedelta(days=days - 1)
     window_dates = [window_start + timedelta(days=i) for i in range(days)]
     logs_in_window = [log for log in recent_logs if log.log_date >= window_start]
-    recorded_dates = {log.log_date for log in logs_in_window}
+    recorded_dates_all = {log.log_date for log in logs_in_window}
 
     done_by_day = {d: 0 for d in window_dates}
     skip_by_day = {d: 0 for d in window_dates}
-    done_by_habit = {h.id: 0 for h in habits}
-    skip_by_habit = {h.id: 0 for h in habits}
-
     for log in logs_in_window:
         if log.completed:
             done_by_day[log.log_date] += 1
-            done_by_habit[log.habit_id] += 1
         elif _is_skipped(log):
             skip_by_day[log.log_date] += 1
+
+    # Intizom foizi va qolib ketgan odatlar faqat tugagan (bugundan oldingi) kunlardan olinadi
+    past_dates = [d for d in window_dates if d < today]
+    past_logs = [log for log in logs_in_window if log.log_date < today]
+    past_recorded_dates = {log.log_date for log in past_logs}
+
+    done_by_habit = {h.id: 0 for h in habits}
+    skip_by_habit = {h.id: 0 for h in habits}
+    for log in past_logs:
+        if log.completed:
+            done_by_habit[log.habit_id] += 1
+        elif _is_skipped(log):
             skip_by_habit[log.habit_id] += 1
 
-    total_done_window = sum(done_by_habit.values())
-    total_possible_window = total_habits * days
-    rate_all_days = (
-        round((total_done_window / total_possible_window) * 100, 1)
-        if total_possible_window
+    past_days_total = len(past_dates)
+    past_recorded_count = len(past_recorded_dates)
+    past_empty_count = past_days_total - past_recorded_count
+    total_done_past = sum(done_by_habit.values())
+    total_possible_past_all = total_habits * past_days_total
+    total_possible_past_recorded = total_habits * past_recorded_count
+
+    rate_past_all = (
+        round((total_done_past / total_possible_past_all) * 100, 1)
+        if total_possible_past_all
         else 0.0
     )
-    recorded_count = len(recorded_dates)
-    empty_count = days - recorded_count
-    total_possible_recorded = total_habits * recorded_count
-    rate_recorded = (
-        round((total_done_window / total_possible_recorded) * 100, 1)
-        if total_possible_recorded
+    rate_past_recorded = (
+        round((total_done_past / total_possible_past_recorded) * 100, 1)
+        if total_possible_past_recorded
         else 0.0
     )
 
@@ -139,22 +149,27 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         key=lambda x: (x["done"], -x["skipped"], x["name"]),
     )
     weakest = [
-        f"{x['name']} ({x['done']}/{recorded_count} yozuvli kunda"
+        f"{x['name']} ({x['done']}/{past_recorded_count} tugagan yozuvli kunda"
         + (f", {x['skipped']} skip" if x["skipped"] else "")
         + ")"
         for x in habit_stats[:4]
-        if recorded_count > 0 and x["done"] < recorded_count
+        if past_recorded_count > 0 and x["done"] < past_recorded_count
     ]
     strongest = [
-        f"{x['name']} ({x['done']}/{recorded_count} yozuvli kunda)"
-        for x in reversed(habit_stats[-3:])
-        if recorded_count > 0 and x["done"] > 0
+        f"{x['name']} ({x['done']}/{past_recorded_count})"
+        for x in reversed(habit_stats[-4:])
+        if past_recorded_count > 0 and x["done"] > 0
     ]
 
     daily_lines = []
     for d in window_dates:
         d_uz = DAY_NAMES_UZ.get(d.strftime("%A").lower(), "")[:3]
-        if d in recorded_dates:
+        if d == today:
+            skip_note = f", {skip_by_day[d]} skip" if skip_by_day[d] else ""
+            daily_lines.append(
+                f"{d} ({d_uz}, bugun - davom etmoqda): {done_by_day[d]}/{total_habits}{skip_note}"
+            )
+        elif d in recorded_dates_all:
             skip_note = f", {skip_by_day[d]} skip" if skip_by_day[d] else ""
             daily_lines.append(f"{d} ({d_uz}): {done_by_day[d]}/{total_habits}{skip_note}")
         else:
@@ -183,18 +198,18 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         f"Sana va vaqt (Toshkent): {today} ({day_uz}), {now.strftime('%H:%M')}",
         f"Ketma-ket faol kunlar (streak, >=1 odat bajarilgan): {streak_days} kun",
         "",
-        f"BUGUNGI HOLAT ({len(done_today)}/{total_habits} = {today_rate}%):",
+        f"BUGUNGI HOLAT (kun hali tugamagan, pastdagi tarixiy foizga qo'shilmagan: {len(done_today)}/{total_habits} = {today_rate}%):",
         f"- Bajarilgan: {', '.join(done_today) if done_today else 'hali yoq'}",
-        f"- Bajarilmagan (hali kutmoqda): {', '.join(pending_today) if pending_today else 'qolmadi'}",
+        f"- Hali kutmoqda: {', '.join(pending_today) if pending_today else 'qolmadi'}",
         f"- O'tkazib yuborilgan (skip): {', '.join(skipped_today) if skipped_today else 'yoq'}",
         "",
-        f"OXIRGI {days} KUN ({window_start} .. {today}):",
-        f"- Yozuv kiritilgan kunlar: {recorded_count}/{days} ({empty_count} kunda yozuv yo'q)",
-        f"- Faqat yozuv bor {recorded_count} kun bo'yicha intizom: {rate_recorded}% ({total_done_window}/{total_possible_recorded})",
-        f"- Barcha {days} kun (bo'sh kunlar=0% qo'shilganda): {rate_all_days}% ({total_done_window}/{total_possible_window})",
-        f"- Yozuv bor kunlarda qolib ketgan odatlar: {', '.join(weakest) if weakest else 'yoq'}",
-        f"- Yozuv bor kunlarda eng barqaror odatlar: {', '.join(strongest) if strongest else 'yoq'}",
-        f"- Kunma-kun: {' | '.join(daily_lines)}",
+        f"TUGAGAN OXIRGI {past_days_total} KUN ({window_start} .. {today - timedelta(days=1)}):",
+        f"- Yozuv kiritilgan kunlar: {past_recorded_count}/{past_days_total} ({past_empty_count} kunda yozuv yo'q)",
+        f"- Faqat yozuv bor {past_recorded_count} kun bo'yicha intizom: {rate_past_recorded}% ({total_done_past}/{total_possible_past_recorded})",
+        f"- Barcha {past_days_total} tugagan kun (bo'sh kunlar=0% qo'shilganda): {rate_past_all}% ({total_done_past}/{total_possible_past_all})",
+        f"- Tugagan kunlarda qolib ketgan odatlar: {', '.join(weakest) if weakest else 'yoq'}",
+        f"- Tugagan kunlarda barqaror odatlar: {', '.join(strongest) if strongest else 'yoq'}",
+        f"- Kunma-kun ({days} kun): {' | '.join(daily_lines)}",
         "",
         f"SPORT REJASI (faol hafta: {week_label}, bugun: {day_uz}):",
         "\n".join(workout_lines) if workout_lines else "- Bugunga faol mashq belgilanmagan (dam olish kuni).",
@@ -462,13 +477,20 @@ def create_agent_tools(db: Session):
         done_dates = {log.log_date for log in logs if log.completed}
         streak_days = _compute_active_streak(done_dates, today)
 
-        window_logs = [log for log in logs if log.log_date >= start_date]
-        recorded_dates = {log.log_date for log in window_logs}
+        exclude_today = days > 1
+        eval_days = days - 1 if exclude_today else 1
+        eval_end = today - timedelta(days=1) if exclude_today else today
+        eval_logs = [
+            log for log in logs
+            if start_date <= log.log_date <= eval_end
+        ]
+
+        recorded_dates = {log.log_date for log in eval_logs}
         recorded_count = len(recorded_dates)
         done_counts = {h.id: 0 for h in habits}
         skip_counts = {h.id: 0 for h in habits}
 
-        for log in window_logs:
+        for log in eval_logs:
             if log.completed:
                 done_counts[log.habit_id] += 1
             elif _is_skipped(log):
@@ -485,9 +507,9 @@ def create_agent_tools(db: Session):
                 "completed_days": c,
                 "skipped_days": s,
                 "recorded_days": recorded_count,
-                "out_of_days": days,
+                "out_of_days": eval_days,
                 "rate_recorded_percent": round((c / recorded_count) * 100, 1) if recorded_count else 0.0,
-                "rate_all_days_percent": round((c / days) * 100, 1),
+                "rate_all_days_percent": round((c / eval_days) * 100, 1) if eval_days else 0.0,
             })
 
         breakdown_sorted = sorted(
@@ -495,17 +517,18 @@ def create_agent_tools(db: Session):
             key=lambda x: (x["completed_days"], -x["skipped_days"]),
             reverse=True,
         )
-        total_possible_all = len(habits) * days
+        total_possible_all = len(habits) * eval_days
         total_possible_recorded = len(habits) * recorded_count
         overall_rate = round((total_done / total_possible_all) * 100, 1) if total_possible_all else 0.0
         recorded_rate = round((total_done / total_possible_recorded) * 100, 1) if total_possible_recorded else 0.0
 
         return {
-            "period_days": days,
+            "period_days": eval_days,
+            "today_excluded_from_rate": exclude_today,
             "from_date": str(start_date),
-            "to_date": str(today),
+            "to_date": str(eval_end),
             "recorded_days": recorded_count,
-            "empty_days": days - recorded_count,
+            "empty_days": eval_days - recorded_count,
             "active_streak_days": streak_days,
             "total_completed": total_done,
             "total_possible_recorded": total_possible_recorded,
