@@ -55,11 +55,7 @@ def _is_retryable_error(exc: Exception) -> bool:
     )
 
 
-def _generate_with_retry(
-    client: genai.Client,
-    contents,
-    config: types.GenerateContentConfig,
-):
+def _generate_with_retry(client: genai.Client, contents, config: types.GenerateContentConfig):
     last_exc = None
     for model_name in _get_model_candidates():
         for attempt in range(MAX_RETRIES_PER_MODEL):
@@ -97,18 +93,18 @@ def _build_system_instruction(db: Session) -> str:
         "Qoidalar:\n"
         "1. Har doim o'zbek tilida, to'g'ridan-to'g'ri, lo'nda va amaliy javob ber. "
         "Bo'sh maqtov ('barakalla!', 'ajoyib!') va umumiy motivatsion gaplarni yozma.\n"
-        "2. Oxirgi N kunlik tahlilda quyidagilarni aniq ajratib ko'rsat:\n"
-        "   - nechta kunda yozuv bor va nechtasida yozuv yo'q (bo'sh kunlarni 'yutqazilgan' deb taxmin qilma);\n"
-        "   - faqat yozuv bor kunlar bo'yicha intizom foizi (buni barcha N kun foizi bilan aralashtirma!);\n"
-        "   - kunma-kun qisqa holat (to'liq / qisman / yozuv yo'q);\n"
-        "   - yozuv bor kunlar kesimida qolib ketgan odatlar va bugun hali bajarilmagan punktlar.\n"
-        "3. Foydalanuvchi 7 kundan uzoqroq davrni (masalan, 30 kunlik) so'rasa, albatta get_stats_summary(days=...) tool'ini chaqir.\n"
-        "4. Foydalanuvchi biror odatni bajarganini yoki skip qilganini aytsa, har biri uchun log_daily_item tool'ini chaqir "
+        "2. Oxirgi N kunlik tahlilda BUGUNGI (hali tugamagan) kunni tarixiy foizga va 'qolib ketgan odatlar' ga qo'shma — "
+        "uni alohida 'Bugun (davom etmoqda)' qismida ko'rsat.\n"
+        "3. 'Qaysi kunda nima qolib ketgan?' deb so'ralsa, FAQAT yuqoridagi 'Aniq qaysi tugagan kunda nima qolib ketgan' "
+        "qatori yoki get_stats_summary qaytargan missed_by_date ro'yxatiga tayan. "
+        "Agar u bo'sh ('yoq') bo'lsa, aynan shu tugagan kunlarda birorta ham odat qolib ketmaganini ayt. "
+        "Hech qachon o'zingdan kun, skip soni yoki qolib ketgan odat to'qima; oldingi chat xabarlaridagi raqamlar snapshot'dan farq qilsa, faqat JONLI MA'LUMOTLAR ga ishon.\n"
+        "4. Foydalanuvchi 7 kundan uzoqroq davrni (masalan, 30 kunlik) so'rasa, albatta get_stats_summary(days=...) tool'ini chaqir.\n"
+        "5. Foydalanuvchi biror odatni bajarganini yoki skip qilganini aytsa, har biri uchun log_daily_item tool'ini chaqir "
         "(skip bo'lsa: completed=False, notes='skipped'; kechagi/o'tgan kun bo'lsa: log_date='YYYY-MM-DD'). "
-        "Tool ma'lumotni yangilagandan keyin eski snapshot emas, tool qaytargan natijaga tayanib sana va odat nomlarini aniq tasdiqla.\n"
-        "5. Mashq rejasini o'zgartirish so'ralsa, update_workout_plan tool'idan foydalan. "
-        "O'zgarish so'ralmagan bo'lsa, faqat faol rejadagi mashqlar asosida tavsiya ber.\n"
-        "6. Javoblarni ixcham tut (odatda 4-7 qator): holat -> bo'shliq -> bugun uchun 1-2 aniq harakat."
+        "Tool natijasiga tayanib sana va odat nomlarini aniq tasdiqla.\n"
+        "6. Mashq rejasini o'zgartirish so'ralsa, update_workout_plan tool'idan foydalan.\n"
+        "7. Javoblarni ixcham tut (odatda 4-7 qator): holat -> bo'shliq (agar bor bo'lsa) -> bugun uchun 1-2 aniq harakat."
     )
 
 
@@ -127,35 +123,23 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
     recent_messages.reverse()
 
     contents = [
-        types.Content(
-            role=msg.role,
-            parts=[types.Part.from_text(text=msg.content)],
-        )
+        types.Content(role=msg.role, parts=[types.Part.from_text(text=msg.content)])
         for msg in recent_messages
     ]
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=user_message)],
-        )
-    )
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
 
     config = types.GenerateContentConfig(
         system_instruction=_build_system_instruction(db),
         tools=tool_functions,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        temperature=0.25,
+        temperature=0.15,
     )
 
     tools_used = []
     final_reply = ""
 
     for _ in range(MAX_TOOL_STEPS):
-        response = _generate_with_retry(
-            client=client,
-            contents=contents,
-            config=config,
-        )
+        response = _generate_with_retry(client=client, contents=contents, config=config)
 
         if response.function_calls:
             if response.candidates and response.candidates[0].content:
@@ -178,15 +162,10 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
                         result = {"error": f"Tool xatosi: {str(exc)}"}
 
                 function_response_parts.append(
-                    types.Part.from_function_response(
-                        name=tool_name,
-                        response={"result": result},
-                    )
+                    types.Part.from_function_response(name=tool_name, response={"result": result})
                 )
 
-            contents.append(
-                types.Content(role="user", parts=function_response_parts)
-            )
+            contents.append(types.Content(role="user", parts=function_response_parts))
             continue
 
         final_reply = (response.text or "").strip()
@@ -198,14 +177,7 @@ def run_agent(db: Session, user_message: str, session_id: str = "default") -> di
     unique_tools = list(dict.fromkeys(tools_used))
     data_updated = any(t in MUTATING_TOOLS for t in unique_tools)
 
-    db.add(
-        models.ChatMessage(
-            session_id=session_id,
-            role="user",
-            content=user_message,
-            tool_used=None,
-        )
-    )
+    db.add(models.ChatMessage(session_id=session_id, role="user", content=user_message, tool_used=None))
     db.add(
         models.ChatMessage(
             session_id=session_id,

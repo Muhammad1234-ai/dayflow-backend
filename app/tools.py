@@ -110,6 +110,9 @@ def build_coach_context(db: Session, days: int = 7) -> str:
     past_dates = [d for d in window_dates if d < today]
     past_logs = [log for log in logs_in_window if log.log_date < today]
     past_recorded_dates = {log.log_date for log in past_logs}
+    past_day_map = {}
+    for log in past_logs:
+        past_day_map.setdefault(log.log_date, {})[log.habit_id] = log
 
     done_by_habit = {h.id: 0 for h in habits}
     skip_by_habit = {h.id: 0 for h in habits}
@@ -162,6 +165,7 @@ def build_coach_context(db: Session, days: int = 7) -> str:
     ]
 
     daily_lines = []
+    missed_lines = []
     for d in window_dates:
         d_uz = DAY_NAMES_UZ.get(d.strftime("%A").lower(), "")[:3]
         if d == today:
@@ -172,6 +176,18 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         elif d in recorded_dates_all:
             skip_note = f", {skip_by_day[d]} skip" if skip_by_day[d] else ""
             daily_lines.append(f"{d} ({d_uz}): {done_by_day[d]}/{total_habits}{skip_note}")
+            d_map = past_day_map.get(d, {})
+            d_missed = []
+            for h in habits:
+                entry = d_map.get(h.id)
+                if entry and entry.completed:
+                    continue
+                if _is_skipped(entry):
+                    d_missed.append(f"{h.name} (skip)")
+                else:
+                    d_missed.append(h.name)
+            if d_missed:
+                missed_lines.append(f"{d} ({d_uz}): {', '.join(d_missed)}")
         else:
             daily_lines.append(f"{d} ({d_uz}): yozuv yo'q")
 
@@ -207,8 +223,9 @@ def build_coach_context(db: Session, days: int = 7) -> str:
         f"- Yozuv kiritilgan kunlar: {past_recorded_count}/{past_days_total} ({past_empty_count} kunda yozuv yo'q)",
         f"- Faqat yozuv bor {past_recorded_count} kun bo'yicha intizom: {rate_past_recorded}% ({total_done_past}/{total_possible_past_recorded})",
         f"- Barcha {past_days_total} tugagan kun (bo'sh kunlar=0% qo'shilganda): {rate_past_all}% ({total_done_past}/{total_possible_past_all})",
-        f"- Tugagan kunlarda qolib ketgan odatlar: {', '.join(weakest) if weakest else 'yoq'}",
+        f"- Tugagan kunlarda qolib ketgan odatlar: {', '.join(weakest) if weakest else 'yoq (barcha yozuvli tugagan kunlar toliq bajarilgan)'}",
         f"- Tugagan kunlarda barqaror odatlar: {', '.join(strongest) if strongest else 'yoq'}",
+        f"- Aniq qaysi tugagan kunda nima qolib ketgan: {' | '.join(missed_lines) if missed_lines else 'yoq (0 ta qolib ketgan, 0 ta skip)'}",
         f"- Kunma-kun ({days} kun): {' | '.join(daily_lines)}",
         "",
         f"SPORT REJASI (faol hafta: {week_label}, bugun: {day_uz}):",
@@ -489,12 +506,34 @@ def create_agent_tools(db: Session):
         recorded_count = len(recorded_dates)
         done_counts = {h.id: 0 for h in habits}
         skip_counts = {h.id: 0 for h in habits}
+        eval_day_map = {}
 
         for log in eval_logs:
+            eval_day_map.setdefault(log.log_date, {})[log.habit_id] = log
             if log.completed:
                 done_counts[log.habit_id] += 1
             elif _is_skipped(log):
                 skip_counts[log.habit_id] += 1
+
+        missed_by_date = []
+        total_skipped = 0
+        for d in sorted(recorded_dates):
+            d_map = eval_day_map.get(d, {})
+            d_incomplete, d_skipped = [], []
+            for h in habits:
+                entry = d_map.get(h.id)
+                if entry and entry.completed:
+                    continue
+                if _is_skipped(entry):
+                    d_skipped.append(h.name)
+                    total_skipped += 1
+                else:
+                    d_incomplete.append(h.name)
+            if d_incomplete or d_skipped:
+                missed_by_date.append({"date": str(d), "incomplete": d_incomplete, "skipped": d_skipped})
+
+        eval_dates = [start_date + timedelta(days=i) for i in range(eval_days)]
+        empty_dates = [str(d) for d in eval_dates if d not in recorded_dates]
 
         breakdown = []
         total_done = 0
@@ -528,13 +567,16 @@ def create_agent_tools(db: Session):
             "from_date": str(start_date),
             "to_date": str(eval_end),
             "recorded_days": recorded_count,
-            "empty_days": eval_days - recorded_count,
+            "empty_days": len(empty_dates),
+            "empty_dates": empty_dates[:14],
             "active_streak_days": streak_days,
             "total_completed": total_done,
+            "total_skipped": total_skipped,
             "total_possible_recorded": total_possible_recorded,
             "recorded_days_completion_percent": recorded_rate,
             "total_possible_all_days": total_possible_all,
             "all_days_completion_percent": overall_rate,
+            "missed_by_date": missed_by_date,
             "strongest_habit": breakdown_sorted[0],
             "weakest_habit": breakdown_sorted[-1],
             "habits_breakdown": breakdown_sorted,
